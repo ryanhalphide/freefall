@@ -461,6 +461,7 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._empty_streak = 0  # consecutive turns with no valid command lines
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -1840,9 +1841,19 @@ class Brain:
             restarts=guard.restarts,
         )
         if n_cmds == 0:
-            self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
+            self._empty_streak += 1
+            if self._empty_streak == 1:
+                self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
+            else:
+                self.feedback.append(
+                    f"Your last {self._empty_streak} replies had no valid command lines. "
+                    "Emit exactly one command line now (for example: press cmd+space), "
+                    "or `say` what is blocking you, or `done` if the task is complete."
+                )
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
+        if n_cmds > 0:
+            self._empty_streak = 0
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
         # The dispatcher may have stopped after the provider's last chunk.
@@ -1873,10 +1884,17 @@ class Brain:
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
-        if acts == self._prev_actions and not moved:
+        # A single repeated click/scroll that keeps changing the screen is
+        # progress (wizard Next, scrolling). A repeated multi-action
+        # sequence is a loop even when the screen changes each time:
+        # reopening Spotlight and retyping the same query changes the
+        # screen every turn yet never advances (observed live).
+        single_progress = len(acts) == 1 and acts[0].split(" ", 1)[0] in ("click", "double", "scroll", "el_press")
+        if acts == self._prev_actions and (not moved or not single_progress):
             self._repeat_streak += 1
         else:
             self._repeat_streak = 0
+        self._empty_streak = 0  # consecutive turns with no valid command lines
         self._prev_actions = list(acts)
         if len(self._repeat_blocked) == len(acts):
             result.status = "stuck"
@@ -1885,7 +1903,9 @@ class Brain:
         if self._repeat_streak == 1:
             self.feedback.append(
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
-                "the task. Do something different, or say what is blocking you. The same actions again will be "
+                "the task. Do not restart the sequence; continue from the current screen state (for example, "
+                "if a search field already shows your query, press return or click the result). "
+                "Do something different, or say what is blocking you. The same actions again will be "
                 "skipped."
             )
         return False
@@ -2008,6 +2028,17 @@ class Brain:
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
                         "Verify the target position or try a different control."
+                    )
+                elif cmd.verb in ("type", "el_type", "press", "open"):
+                    # Keystrokes/app-open that changed nothing: focus may be
+                    # elsewhere or the shortcut did not land. Tell the
+                    # planner instead of letting it repeat blindly.
+                    no_change = True
+                    self.feedback.append(
+                        f"No visible screen change after {cmd.as_written}. "
+                        "The input may not have landed or focus is elsewhere: "
+                        "click the target field/app first, wait, or use a different approach. "
+                        "Do not repeat the same sequence unchanged."
                     )
             self._last_mutating_cmd = None
         return no_change
@@ -2326,6 +2357,10 @@ class Brain:
             # Let the screen react before the next observation.
             await self._settle()
             if self._after_repeat(changes0, result):
+                break
+            if self._empty_streak >= 3:
+                result.status = "stuck"
+                result.error = "model produced no valid command lines 3 turns running"
                 break
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.

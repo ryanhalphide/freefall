@@ -125,7 +125,14 @@ def build_setup_message(
                     {
                         "name": t.name,
                         "description": t.description,
-                        **({"parameters": t.parameters} if t.parameters else {}),
+                        # ToolSpec.parameters is plain JSON Schema (lowercase types,
+                        # enum), shared with OpenAI/Qwen. Gemini's `parameters`
+                        # field is the OpenAPI-subset Schema (uppercase type
+                        # enum); JSON Schema belongs under parametersJsonSchema.
+                        # Sending it as `parameters` risks the declarations
+                        # being dropped: setup succeeds, Live talks, never acts
+                        # (upstream #1359).
+                        **({"parametersJsonSchema": t.parameters} if t.parameters else {}),
                         **({"behavior": "NON_BLOCKING"} if non_blocking else {}),
                     }
                     for t in tools

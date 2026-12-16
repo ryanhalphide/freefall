@@ -460,9 +460,14 @@ SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown
 
 
 def is_focus_key(cmd: Command) -> bool:
-    """`press` or `hold` of Space or Return: it presses whatever has focus."""
+    """`press` or `hold` of Space or Return: it presses whatever has focus.
+    A chord is not a focus press: Cmd+Space opens Spotlight and Cmd+Return
+    is a send shortcut (its own rule), neither presses the focused button.
+    Shift+Space/Return still press focus (a space / a newline in a field,
+    a button press on a focused button)."""
     if cmd.verb == "press":
-        return bool(set(cmd.args["keys"]) & FOCUS_KEYS)
+        keys = set(cmd.args["keys"])
+        return bool(keys & FOCUS_KEYS) and not (keys & {"cmd", "control", "option", "fn"})
     return cmd.verb == "hold" and cmd.args.get("key") in FOCUS_KEYS
 
 
@@ -749,8 +754,19 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        confirm_unknown_focus: bool = True,
     ):
         self.fast_path = fast_path
+        # False: Space/Return/typed spaces with an unknown focused element
+        # run on the risk score alone (hard floors and deny rules still
+        # apply). Default True preserves ask-first.
+        self.confirm_unknown_focus = confirm_unknown_focus
+        # True between an allowed launcher chord (Cmd+Space Spotlight,
+        # Cmd+Tab app switcher) and the Return/Escape/click that closes
+        # it: typing + Return there only searches/opens an app, so the
+        # unknown-focus floor does not apply (issue: benign open-app
+        # flows auto-denied non-interactively).
+        self.launcher_open = False
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -1063,9 +1079,22 @@ class SafetyGate:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
-            if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
+            if (
+                not floor
+                and self.confirm_unknown_focus
+                and not self.launcher_open
+                and presses_focus(cmd)
+                and not command_element(cmd)
+                and not targets
+                and not under
+            ):
                 floor = "the focused element is unknown"
-            if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
+            if (
+                not floor
+                and self.confirm_unknown_focus
+                and cmd.verb in TEXT_VERBS
+                and _tab_then_press(cmd.args["text"])
+            ):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"
@@ -1110,6 +1139,12 @@ class SafetyGate:
             v = Verdict(
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
+        if (
+            v.action == "confirm"
+            and v.reason == "the focused element is unknown"
+            and (self.launcher_open or not self.confirm_unknown_focus)
+        ):
+            v = Verdict("allow", v.reason + " (launcher open)" if self.launcher_open else v.reason + " (unknown-focus confirmations off)", v.risk, v.decision_ms, v.backend)
         if v.action == "confirm" and not self.confirmations:
             closes = self.closes(cmd)
             if closes:
@@ -1187,6 +1222,12 @@ class SafetyGate:
             else:
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
         if v.action != "deny":
+            if cmd.verb == "press" and set(cmd.args["keys"]) in ({"cmd", "space"}, {"cmd", "tab"}):
+                self.launcher_open = True
+            elif cmd.verb in ("click", "double", "el_press") or (
+                cmd.verb == "press" and set(cmd.args["keys"]) & {"return", "escape"}
+            ):
+                self.launcher_open = False
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])
             elif cmd.verb == "release":

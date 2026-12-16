@@ -34,7 +34,7 @@ from .resolve import Found, Resolver
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Never claim you opened, clicked, typed or did something without calling act or task delegate first — speaking is not acting. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
@@ -416,6 +416,9 @@ class LiveAgent:
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
         if ev.kind == "tool_call":
+            # brain.log evidence: Live tool calls were previously invisible
+            # outside in-memory trace/metrics (#1359 was undiagnosable).
+            print(f"live tool_call: {ev.name}", file=sys.stderr, flush=True)
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
                 # second click. A running call answers when it finishes.
@@ -509,6 +512,11 @@ class LiveAgent:
         )
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
+        )
+        print(
+            f"live tool_result: {ev.name} ok={bool(result.get('ok', True))}",
+            file=sys.stderr,
+            flush=True,
         )
         await self._reply(ev, result)
 

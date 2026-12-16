@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
@@ -50,8 +52,36 @@ class Executor:
             res.error = "element commands need a client with an element table"
             return res
         if cmd.verb == "open" and self.live:
-            # Opening apps and folders is done by the Freefall app client.
-            res.error = "open needs the Freefall app client"
+            # Local runner: open the app/folder/URL directly instead of
+            # forcing the planner through Spotlight (which races focus and
+            # toggles). argv form, no shell; the safety gate already ran.
+            name = str(cmd.args.get("text") or cmd.args.get("name") or "").strip()
+            if sys.platform != "darwin" or not name:
+                res.error = "open needs the Freefall app client"
+                return res
+            argv = ["open", name] if "://" in name or name.startswith("/") else ["open", "-a", name]
+            try:
+                proc = await asyncio.to_thread(
+                    subprocess.run, argv, capture_output=True, text=True, timeout=10
+                )
+            except Exception as exc:
+                res.error = f"open failed: {exc}"
+                return res
+            if proc.returncode != 0:
+                # Not an app name: maybe a folder like "Downloads".
+                from pathlib import Path
+
+                folder = Path.home() / name
+                if folder.is_dir():
+                    proc = await asyncio.to_thread(
+                        subprocess.run, ["open", str(folder)], capture_output=True, text=True, timeout=10
+                    )
+            if proc.returncode != 0:
+                res.error = f"open {name!r} failed: {(proc.stderr or '').strip()[:160]}"
+                return res
+            res.opened_app = name
+            res.posted_t = self.clock.now()
+            res.injected = True
             return res
         if cmd.verb == "copy" and self.live:
             res.error = "copy needs the Freefall app client"

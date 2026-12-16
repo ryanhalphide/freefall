@@ -2032,8 +2032,9 @@ class Brain:
                 elif cmd.verb in ("type", "el_type", "press", "open"):
                     # Keystrokes/app-open that changed nothing: focus may be
                     # elsewhere or the shortcut did not land. Tell the
-                    # planner instead of letting it repeat blindly.
-                    no_change = True
+                    # planner instead of letting it repeat blindly. Not a
+                    # done-refusal by itself (typing into an already-correct
+                    # field may change nothing visible).
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
                         "The input may not have landed or focus is elsewhere: "

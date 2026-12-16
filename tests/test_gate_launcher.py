@@ -13,7 +13,7 @@ LOW = 0.1 * 4
 
 
 def gate(**kw):
-    return SafetyGate(FakeDecider({"risk": 0}), live=True, confirm=lambda c, v: _no(), **kw)
+    return SafetyGate(FakeDecider({"risk": 0}), live=True, platform="macos", confirm=lambda c, v: _no(), **kw)
 
 
 async def _no():

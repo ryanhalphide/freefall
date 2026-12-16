@@ -64,9 +64,11 @@ task add "..." | task activate ID | task done ID
 done "summary"            (the whole task is complete)
 {draw}
 How to work:
-- Start with the single most useful command immediately; speed matters.
+- Start with the single most useful command immediately; speed matters. Never reply with prose only, and never reply empty: if you are unsure, inspect the region you need, or say what is blocking you.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
+- If the screenshot or Feedback says a command had no visible effect, it did not land: do not repeat it or the sequence around it. Change approach instead: click the target first so it has focus, use an element (#N) or point command, use the keyboard, or open the app or folder directly, then check the next screenshot.
+- Write done only when the screenshot in front of you shows the task's result. Having sent the commands is not proof they worked; if the result is not visible yet, wait, inspect, or keep working.
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
 {draw_in_app}

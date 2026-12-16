@@ -723,6 +723,9 @@ class Session:
                 if "drive_consent" in d:
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
+                        # Not a disconnect: the session stays open, Drive
+                        # ends. Logged so it is not mistaken for one.
+                        log(f"ws: {self.id} drive consent revoked; mode drive -> dry-run")
                         await self.stop()
                         self.mode = "dry-run"
             case "computer.command.results":
@@ -1343,6 +1346,7 @@ class Session:
         """The frame guard tripped: end Live and any running task now, so no
         further model call happens in this session."""
         self.last_error = f"frame guard tripped: {self.frame_guard.tripped}"
+        log(f"ws: {self.id} {self.last_error}; Live and task stopped, session stays open")
         await self.live_stop()
         await self.stop(False)
 

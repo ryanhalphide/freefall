@@ -1847,8 +1847,9 @@ class Brain:
             else:
                 self.feedback.append(
                     f"Your last {self._empty_streak} replies had no valid command lines. "
-                    "Emit exactly one command line now (for example: press cmd+space), "
-                    "or `say` what is blocking you, or `done` if the task is complete."
+                    "Emit exactly one command line now: the next step of the task, "
+                    "or `say` what is blocking you, or `done` if the screenshot "
+                    "already shows the task complete."
                 )
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")

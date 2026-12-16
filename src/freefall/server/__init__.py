@@ -24,7 +24,7 @@ from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
 from .dispatch import DryRunOnly, MissingKey
-from .session import Session
+from .session import Session, log
 
 
 def socket_path(port):
@@ -108,7 +108,11 @@ class Hub:
         return self.owner_proof(data) is not None
 
     async def websocket(self, ws):
+        # Every way a session can end leaves one line in brain.log: a Drive
+        # session that drops with no reason recorded is undebuggable (the
+        # app reconnects by itself, so the drop itself is easy to miss).
         if ws.request.path != "/v1/session":
+            log(f"ws: rejected path {ws.request.path!r} (1008)")
             await ws.close(1008, "expected /v1/session")
             return
         s = Session(self.cfg, ws, task_ids=self.task_ids)
@@ -116,22 +120,24 @@ class Hub:
             async with asyncio.timeout(10):
                 raw = await ws.recv()
             if not isinstance(raw, str):
-                raise ValueError
+                raise ValueError("session.create was not text")
             first = json.loads(raw)
             if not isinstance(first["data"], dict):
-                raise ValueError
+                raise ValueError("session.create data was not an object")
             if first["type"] != "session.create":
-                raise ValueError
+                raise ValueError(f"first event was {first['type']!r}, not session.create")
             proof = self.owner_proof(first["data"])  # pops the owner fields before anything sees the data
             if proof is None and self.owner_only:
                 # The app's brain: another local process or user gets no
                 # session, so no planning on the user's keys and no notes.
+                log(f"ws: {s.id} rejected, no owner proof (1008)")
                 await ws.close(1008, "this brain serves only the app that started it")
                 return
             s.owner = proof is not None
             s.owner_proof = proof
             await s.create(first["data"])
             self.sessions.add(s)
+            log(f"ws: {s.id} connected mode={s.mode} owner={s.owner} consent={s.consent}")
             async for msg in ws:
                 try:
                     await s.receive(msg)
@@ -155,10 +161,29 @@ class Hub:
                         code="bad_event",
                         message="Invalid event or busy session",
                     )
-        except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
+                except ConnectionClosed:
+                    raise  # the socket is gone; the outer handler logs it
+                except Exception as exc:
+                    # One bad message must not kill a Drive session: log it,
+                    # tell the client, keep reading. Before this, any
+                    # exception outside the tuple above closed the socket
+                    # abnormally (1006) with nothing in brain.log.
+                    log(f"ws: {s.id} receive failed: {type(exc).__name__}: {exc}")
+                    await s.emit("error", code="internal", message="That event failed; the session is still open")
+            log(f"ws: {s.id} closed by client code={ws.close_code} reason={ws.close_reason!r}")
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError) as exc:
+            log(f"ws: {s.id} invalid session.create: {type(exc).__name__}: {exc} (1008)")
             await ws.close(1008, "invalid session.create or missing consent")
-        except ConnectionClosed:
-            pass
+        except ConnectionClosed as exc:
+            close = exc.rcvd or exc.sent
+            log(f"ws: {s.id} connection lost code={close.code if close else None} "
+                f"reason={close.reason if close else ''!r}")
+        except Exception as exc:
+            # Session setup (or the error reply itself) failed: say so and
+            # close cleanly (1011) so the app's reconnect sees a reason
+            # instead of an abnormal drop.
+            log(f"ws: {s.id} handler failed: {type(exc).__name__}: {exc} (1011)")
+            await ws.close(1011, "brain error; reconnect")
         finally:
             self.sessions.discard(s)
             await s.close()
@@ -252,7 +277,22 @@ def ws_logger() -> logging.Logger:
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    # Heartbeat, explicit: ping every 15s, drop a peer that has not ponged
+    # in 15s. A half-dead socket (app asleep, crashed, or wedged) then ends
+    # as a logged 1011 the app reconnects from, instead of a Drive session
+    # that looks connected and silently never answers. URLSession answers
+    # pings by itself; the CLI client (websockets) does too.
+    async with listen(
+        hub.websocket,
+        host,
+        port,
+        max_size=8 << 20,
+        origins=[None],
+        logger=ws_logger(),
+        ping_interval=15,
+        ping_timeout=15,
+        close_timeout=5,
+    ):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:

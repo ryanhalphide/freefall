@@ -74,6 +74,15 @@ class Executor:
         # app/window instead of creating another one (Finder windows piled
         # up when the planner could not confirm from another display).
         self._opened_targets: set[str] = set()
+        # Cross-run Finder reuse: snapshot of Finder windows before this
+        # run's first folder open, so extras we create can be told apart
+        # from Ryan's pre-existing windows (never closed).
+        self._finder_snapshot: set | None = None
+        self._created_finder_keys: set = set()
+        # Injectable for tests; None uses act/ax.py AX enumeration.
+        self.finder_windows_fn = None
+        self.raise_window_fn = None
+        self.close_window_fn = None
         # Injectable for tests; None reads LaunchServices (act/focus.py).
         self.frontmost_name: Callable[[], str | None] | None = None
 
@@ -117,6 +126,42 @@ class Executor:
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
         return res
+
+    def _finder_windows(self) -> list:
+        if self.finder_windows_fn is not None:
+            try:
+                return list(self.finder_windows_fn())
+            except Exception:
+                return []
+        try:
+            from .ax import finder_windows
+            return finder_windows()
+        except Exception:
+            return []
+
+    def _raise_finder(self, win) -> None:
+        try:
+            if self.raise_window_fn is not None:
+                self.raise_window_fn(win)
+            else:
+                from .ax import raise_window
+                raise_window(win)
+        except Exception:
+            pass
+
+    def _close_finder(self, win) -> bool:
+        try:
+            if self.close_window_fn is not None:
+                return bool(self.close_window_fn(win))
+            from .ax import close_window
+            return close_window(win)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _finder_match(win, folder: Path) -> bool:
+        doc = (getattr(win, "document", "") or "").rstrip("/")
+        return doc == str(folder).rstrip("/") or (getattr(win, "title", "") or "") == folder.name
 
     def _frontmost(self) -> str | None:
         if self.frontmost_name is not None:
@@ -180,7 +225,17 @@ class Executor:
                 folder = candidate
         key = f"folder:{folder}" if folder else f"app:{_norm_target(name)}"
         repeat = key in self._opened_targets and not is_url
-        if repeat:
+        # Cross-run reuse: an existing Finder window for this folder (from
+        # an earlier run or Ryan himself) is raised, never duplicated.
+        reuse_win = None
+        if folder and not repeat:
+            wins = self._finder_windows()
+            if self._finder_snapshot is None:
+                self._finder_snapshot = {w.key for w in wins}
+            reuse_win = next((w for w in wins if self._finder_match(w, folder)), None)
+        if reuse_win is not None:
+            argv = ["open", "-a", "Finder"]
+        elif repeat:
             # Already opened this run: focus the existing app/window. For a
             # folder, activating Finder reuses its window; re-opening the
             # path is what piled up extra Finder windows.
@@ -217,13 +272,32 @@ class Executor:
         elif returncode != 0:
             res.error = f"open {name!r} failed: {stderr.strip()[:160]}"
             return res
+        elif reuse_win is not None:
+            self._raise_finder(reuse_win)
+            res.note = (
+                f"A Finder window already shows {name!r}; raised that existing window "
+                "instead of opening another. It is open even if this display does not "
+                "show it. Proceed or write done; do not open it again."
+            )
         elif repeat:
             res.note = (
                 f"{name!r} was already opened this run; focused the existing app/window "
                 "instead of opening another. Proceed with the next step or write done."
             )
+        if folder and reuse_win is None and not repeat and returncode is not None:
+            # Close duplicate windows for this folder that appeared with our
+            # open and were not in the pre-run snapshot: keep the first new
+            # one, close the rest. Ryan's pre-existing windows are untouched.
+            matching = [w for w in self._finder_windows() if self._finder_match(w, folder)]
+            new = [w for w in matching if w.key not in (self._finder_snapshot or set())]
+            for extra in new[1:]:
+                if self._close_finder(extra):
+                    self._created_finder_keys.discard(extra.key)
+            self._created_finder_keys.update(w.key for w in new[:1])
         self._opened_targets.add(key)
-        res.opened_app = name
+        # A folder opens in Finder: name the app that will be frontmost, so
+        # the brain's done check compares Finder, not the folder name.
+        res.opened_app = "Finder" if folder else name
         res.posted_t = self.clock.now()
         res.injected = True
         return res

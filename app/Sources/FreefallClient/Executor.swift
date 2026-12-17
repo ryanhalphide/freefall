@@ -75,6 +75,15 @@ public final class Executor {
     public private(set) var postedCount = 0
     /// Element focused by the last background click, used by `type`.
     var lastFocused: AXNode?
+    /// Targets opened this session: a repeat focuses/reuses instead of
+    /// creating another app/Finder window (mirrors Python executor).
+    var openedTargets: Set<String> = []
+    /// Finder window keys before this session's first folder open, so
+    /// duplicates we create can be told from Ryan's pre-existing windows.
+    var finderSnapshot: Set<String>?
+    private var calculatorPreclearing = false
+    /// Frontmost app name, replaceable in tests.
+    public var frontmostAppName: () -> String? = { Apps.frontmost?.localizedName }
     /// Only the next command can use a verified background Cmd+A.
     private(set) var selectedAll: SelectedAll?
     /// Drive mode with a target app refuses clicks that would land on another
@@ -263,6 +272,19 @@ public final class Executor {
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
         }
         if case .open(let name) = cmd { return open(name) }
+        // Calculator keeps its old entry and typing appends (123+456 became
+        // a 15-digit accumulation). Escape is AC: clear before typing a pure
+        // arithmetic expression, mirroring the Python local executor.
+        if case .type(let text) = cmd, !calculatorPreclearing,
+           mode == .drive || mode == .background, OpenTarget.isArithmetic(text),
+           (targetApp?.lowercased() == "calculator" || frontmostAppName()?.lowercased() == "calculator") {
+            calculatorPreclearing = true
+            _ = execute(.press(keys: ["escape"]), mapping: mapping)
+            var out = execute(cmd, mapping: mapping)
+            calculatorPreclearing = false
+            if out.ok { out.observed["detail"] = "calculator_cleared_escape_ac_before_type_verify_display" }
+            return out
+        }
         // The picture travels with the wire command; the session calls copyPicture.
         if case .copyRegion = cmd { return copyPicture(nil) }
         var planHeld = held
@@ -725,13 +747,47 @@ public final class Executor {
                 done.signal()
             }
         }
-        if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
+        var loads = [Double](repeating: 0, count: 3)
+        getloadavg(&loads, 3)
+        // Slow is not failed: the request is already with LaunchServices and
+        // may still land. open() reports success with a do-not-reopen note.
+        if done.wait(timeout: .now() + OpenTarget.openTimeout(load1: loads[0])) == .timedOut { return "open_slow" }
         return failed ? "open_failed" : nil
     }
 
     /// Set by the session. Missing capture identity must never select a default browser.
     public var targetBrowser: () -> URL? = { nil }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
+
+    /// Finder windows via AX: (key, title, document, node). Fail-soft [].
+    func finderWindows() -> [(key: String, title: String, document: String?, node: AXNode)] {
+        guard let finder = Apps.find("com.apple.finder") else { return [] }
+        return AXNode.application(pid: finder.processIdentifier).allWindows.map { w in
+            let doc = w.string("AXDocument")
+            let f = w.frame
+            let key = "\(w.title)|\(doc ?? "")|\(Int(f?.origin.x ?? 0)),\(Int(f?.origin.y ?? 0)),\(Int(f?.width ?? 0)),\(Int(f?.height ?? 0))"
+            return (key, w.title, doc, w)
+        }
+    }
+
+    func raiseFinderWindow(_ w: AXNode) {
+        w.set(kAXMainAttribute, kCFBooleanTrue)
+        w.perform("AXRaise")
+        Apps.find("com.apple.finder")?.activate(options: [.activateIgnoringOtherApps])
+    }
+
+    /// Close duplicate folder windows created by our open: matching windows
+    /// not in the pre-session snapshot, keeping the first new one. Ryan's
+    /// pre-existing windows are never closed.
+    func closeExtraFinderWindows(folderPath: String) {
+        let matching = finderWindows().filter {
+            OpenTarget.finderWindowMatches(title: $0.title, document: $0.document, folderPath: folderPath)
+        }
+        let new = matching.filter { !(finderSnapshot ?? []).contains($0.key) }
+        for extra in new.dropFirst() {
+            extra.node.node(kAXCloseButtonAttribute)?.perform(kAXPressAction)
+        }
+    }
 
     /// With a target app, `open` may only bring that app forward.
     func isTargetApp(_ path: String) -> Bool {
@@ -785,7 +841,57 @@ public final class Executor {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
         let t = clock.now()
-        if let err = performOpen(target, mode == .drive) { return fail(err) }
+        let dedupeKey: String
+        switch target {
+        case .app(let path): dedupeKey = "app:\(path.lowercased())"
+        case .folder(let path): dedupeKey = "folder:\(path)"
+        case .link(let url, _): dedupeKey = "link:\(url.absoluteString)"
+        }
+        let isLink: Bool = { if case .link = target { return true }; return false }()
+        let repeatOpen = openedTargets.contains(dedupeKey) && !isLink
+        var detail: String?
+        var slow = false
+        if case .folder(let path) = target, !repeatOpen {
+            // Cross-run reuse: raise an existing window for this folder
+            // (earlier run or Ryan's own) instead of piling up another.
+            let wins = finderWindows()
+            if finderSnapshot == nil { finderSnapshot = Set(wins.map { $0.key }) }
+            if let existing = wins.first(where: {
+                OpenTarget.finderWindowMatches(title: $0.title, document: $0.document, folderPath: path)
+            }) {
+                raiseFinderWindow(existing.node)
+                openedTargets.insert(dedupeKey)
+                return ExecOutcome(ok: true, via: "workspace", postedAt: t,
+                                   observed: ["open": kind,
+                                              "detail": "reused_existing_finder_window_do_not_reopen"])
+            }
+        }
+        if repeatOpen, case .folder(let path) = target {
+            // Already opened this session: focus Finder / raise its window.
+            if let existing = finderWindows().first(where: {
+                OpenTarget.finderWindowMatches(title: $0.title, document: $0.document, folderPath: path)
+            }) {
+                raiseFinderWindow(existing.node)
+            } else {
+                Apps.find("com.apple.finder")?.activate(options: [.activateIgnoringOtherApps])
+            }
+            detail = "already_opened_this_session_focused_existing_do_not_reopen"
+        } else if let err = performOpen(target, mode == .drive) {
+            if err == "open_slow" {
+                slow = true
+                detail = "open_slow_under_load_may_still_launch_do_not_reopen_check_frontmost"
+            } else {
+                return fail(err)
+            }
+        }
+        if repeatOpen, detail == nil {
+            detail = "already_opened_this_session_focused_existing_do_not_reopen"
+        }
+        _ = slow
+        openedTargets.insert(dedupeKey)
+        if case .folder(let path) = target, !repeatOpen {
+            closeExtraFinderWindows(folderPath: path)
+        }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.
@@ -802,6 +908,7 @@ public final class Executor {
             }
         }
         var observed = ["open": kind]
+        if let detail { observed["detail"] = detail }
         if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
            let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
             observed["opened_app"] = app.localizedName

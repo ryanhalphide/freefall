@@ -79,4 +79,32 @@ public enum OpenTarget: Equatable, Sendable {
         }
         return nil
     }
+
+    /// Seconds to wait for NSWorkspace open before treating it as slow
+    /// (not failed). Mirrors Python executor.open_timeout: under load
+    /// (load avg ~194 observed) a fixed 5 s wait failed successful opens.
+    public static func openTimeout(load1: Double) -> Double {
+        10.0 + min(20.0, max(0.0, load1 - 4.0))
+    }
+
+    /// Pure arithmetic expression ("123+456"), as typed into Calculator.
+    public static func isArithmetic(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespaces)
+        return t.range(of: #"^[0-9][0-9\s.+\-*/()%=]*[+\-*/][0-9\s.+\-*/()%=]*$"#,
+                       options: .regularExpression) != nil
+    }
+
+    /// Does a Finder window (title + AXDocument) already show this folder?
+    /// Document path wins; title is the fallback when AXDocument is absent.
+    public static func finderWindowMatches(title: String, document: String?, folderPath: String) -> Bool {
+        let want = folderPath.hasSuffix("/") ? String(folderPath.dropLast()) : folderPath
+        if let document, !document.isEmpty {
+            var doc = document
+            if doc.hasPrefix("file://") { doc = String(doc.dropFirst(7)) }
+            doc = doc.removingPercentEncoding ?? doc
+            if doc.hasSuffix("/") { doc = String(doc.dropLast()) }
+            if doc == want { return true }
+        }
+        return title == (want as NSString).lastPathComponent
+    }
 }

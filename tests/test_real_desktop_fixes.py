@@ -87,6 +87,7 @@ def make_executor(monkeypatch, procs, frontmost=None, home=None):
     monkeypatch.setattr(executor_mod.subprocess, "Popen", popen)
     ex = Executor(DryRunBackend(), SessionClock(), live=True)
     ex.frontmost_name = lambda: frontmost
+    ex.finder_windows_fn = lambda: []  # no real Finder windows in tests
     return ex, calls
 
 
@@ -99,7 +100,7 @@ def test_open_timeout_scales_with_load():
 def test_open_timeout_under_load_verifies_frontmost_instead_of_failing(monkeypatch, tmp_path):
     ex, calls = make_executor(monkeypatch, [FakeProc([], timeout=True)], frontmost="Finder", home=tmp_path)
     res = asyncio.run(ex.execute(parse_line('open "Downloads"'), None))
-    assert res.error is None and res.opened_app == "Downloads"
+    assert res.error is None and res.opened_app == "Finder"  # folder -> Finder
     assert "frontmost" in res.note and "Do not open it again" in res.note
     assert calls == [["open", str(tmp_path / "Downloads")]]
 
@@ -196,3 +197,74 @@ def test_local_brain_reports_frontmost_app_to_planner():
     asyncio.run(brain.run("show Downloads"))
     ctx = provider.calls[0]["messages"][1].content
     assert "Frontmost app" in ctx and "Finder" in ctx
+
+
+# ------------------------------------------- cross-run Finder reuse + _app_check
+
+class FakeWin:
+    def __init__(self, title, document, x=0):
+        self.title, self.document, self.x = title, document, x
+        self.y = self.w = self.h = 0
+    @property
+    def key(self):
+        return (self.title, self.document, self.x)
+
+
+def test_existing_downloads_window_reused_cross_run(monkeypatch, tmp_path):
+    ex, calls = make_executor(monkeypatch, [FakeProc([])], frontmost="Finder", home=tmp_path)
+    win = FakeWin("Downloads", str(tmp_path / "Downloads"))
+    ex.finder_windows_fn = lambda: [win]
+    raised = []
+    ex.raise_window_fn = raised.append
+    res = asyncio.run(ex.execute(parse_line('open "Downloads"'), None))
+    assert res.error is None and res.opened_app == "Finder"
+    assert calls == [["open", "-a", "Finder"]]  # raised, no new window
+    assert raised == [win] and "already shows" in res.note
+
+
+def test_extra_finder_windows_we_created_closed_preexisting_kept(monkeypatch, tmp_path):
+    ex, calls = make_executor(monkeypatch, [FakeProc([])], frontmost="Finder", home=tmp_path)
+    doc = str(tmp_path / "Downloads")
+    pre = FakeWin("Documents", str(tmp_path / "Documents"))
+    seq = [[pre], [pre, FakeWin("Downloads", doc, 1), FakeWin("Downloads", doc, 2)]]
+    ex.finder_windows_fn = lambda: seq.pop(0)
+    closed = []
+    ex.close_window_fn = lambda w: closed.append(w) or True
+    res = asyncio.run(ex.execute(parse_line('open "Downloads"'), None))
+    assert res.error is None
+    assert len(closed) == 1 and closed[0].x == 2  # extra duplicate only
+    assert pre not in closed
+
+
+def test_same_app_finder_only_for_folders():
+    from freefall.brain.loop import same_app
+    assert same_app("Downloads", "Finder")
+    assert same_app("/Users/rh2/Downloads", "Finder")
+    assert not same_app("Google Chrome", "Finder")  # Finder front != Chrome open
+
+
+def test_app_check_refuses_once_then_frame_judges():
+    import asyncio as aio
+    from freefall.brain.loop import Brain
+    # Unit-level: exercise _app_check/_verify_done refusal bound directly.
+    brain = object.__new__(Brain)
+    brain._opened = "Calculator"
+    brain._app_check_refused = False
+    brain.cfg = type("C", (), {"dry_run": False, "background": False})()
+    brain.frontmost_app = lambda: "Safari"
+    brain.print = lambda *a: None
+    brain._log = lambda *a, **k: None
+    brain.feedback = []
+    brain._app_check_refused_front = None
+    assert brain._app_check() is not None
+    assert aio.run(brain._verify_done("done")) == 0.0
+    assert brain._app_check() is not None  # same front app: still refused
+    brain.frontmost_app = lambda: "Finder"  # focus moved on since refusal
+    assert brain._app_check() is None  # no false-refusal loop
+    # Document handler unknown + own overlay focus never refuse.
+    brain._opened, brain._app_check_refused = "report.pdf", False
+    brain.frontmost_app = lambda: "Preview"
+    assert brain._app_check() is None
+    brain._opened = "Calculator"
+    brain.frontmost_app = lambda: "Freefall"
+    assert brain._app_check() is None

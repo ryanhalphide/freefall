@@ -51,4 +51,24 @@ import Testing
         #expect(resolve("Utilities/Terminal") == nil)  // app names have no slash
         #expect(resolve("~someone") == nil)
     }
+
+    @Test func openTimeoutScalesWithLoad() {
+        #expect(OpenTarget.openTimeout(load1: 0) == 10.0)
+        #expect(OpenTarget.openTimeout(load1: 14) == 20.0)
+        #expect(OpenTarget.openTimeout(load1: 194) == 30.0)  // capped
+    }
+
+    @Test func arithmeticDetection() {
+        #expect(OpenTarget.isArithmetic("123+456"))
+        #expect(OpenTarget.isArithmetic(" 12 * (3+4) "))
+        #expect(!OpenTarget.isArithmetic("hello"))
+        #expect(!OpenTarget.isArithmetic("123"))
+        #expect(!OpenTarget.isArithmetic("123+abc"))
+    }
+
+    @Test func finderWindowMatching() {
+        #expect(OpenTarget.finderWindowMatches(title: "Downloads", document: "file:///Homes/me/Downloads/", folderPath: "/Homes/me/Downloads"))
+        #expect(OpenTarget.finderWindowMatches(title: "Downloads", document: nil, folderPath: "/Homes/me/Downloads"))
+        #expect(!OpenTarget.finderWindowMatches(title: "Documents", document: "file:///Homes/me/Documents/", folderPath: "/Homes/me/Downloads"))
+    }
 }

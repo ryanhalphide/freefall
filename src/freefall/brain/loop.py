@@ -263,12 +263,22 @@ def global_shortcut(cmd: Command, platform: str | None = None) -> bool:
     return keys in GLOBAL_COMBOS[resolve_platform(platform)]
 
 
+_FOLDER_NAMES = {"downloads", "desktop", "documents", "pictures", "music",
+                 "movies", "public", "home", "applications"}
+
+
 def same_app(opened: str, front: str) -> bool:
     """Is `front` (the frontmost app's name) what `open "opened"` asked for?
-    Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder."""
+    Loose: "Chrome" matches "Google Chrome"; a folder (known name or path)
+    opens in Finder. Finder in front does NOT prove an app open landed."""
     a = opened.strip().lower().removesuffix(".app").strip()
     b = front.strip().lower().removesuffix(".app").strip()
-    return bool(a and b) and (a in b or b in a or b == "finder")
+    if not a or not b:
+        return False
+    if a in b or b in a:
+        return True
+    base = a.rstrip("/").rsplit("/", 1)[-1]
+    return b == "finder" and ("/" in a or base in _FOLDER_NAMES)
 
 
 @dataclass
@@ -451,6 +461,8 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._app_check_refused = False  # done already refused once for _opened
+        self._app_check_refused_front: str | None = None
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -1449,6 +1461,8 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
+                self._app_check_refused = False
+                self._app_check_refused_front = None
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -2178,8 +2192,20 @@ class Brain:
         without bringing it forward, so another app in front is normal there."""
         if self._opened is None or self.cfg.dry_run or self.cfg.background:
             return None
+        # Refusal is bounded: if the frontmost app has changed since the
+        # refusal (planner switched on purpose, or Ryan clicked elsewhere),
+        # a later done is judged by the frame decider instead of refused
+        # forever. Same front app + repeated done keeps refusing.
+        # A document (report.pdf) opens in an unknown handler app.
+        base = self._opened.rstrip("/").rsplit("/", 1)[-1]
+        if "." in base and not base.lower().endswith(".app"):
+            return None
         front = self.frontmost_app()
-        if not front or same_app(self._opened, front):
+        if not front or front.strip().lower() == "freefall":
+            return None  # unknown, or our own overlay took focus
+        if same_app(self._opened, front):
+            return None
+        if self._app_check_refused and front != self._app_check_refused_front:
             return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 
@@ -2206,6 +2232,8 @@ class Brain:
     async def _verify_done(self, summary: str) -> float | None:
         # The caller settled: the done turn may have acted, judge the frame that shows it.
         if why := self._app_check():
+            self._app_check_refused = True
+            self._app_check_refused_front = self.frontmost_app()
             self.print(f"done refused: {why}")
             self._log("done_check", ok=False, reason=why)
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")

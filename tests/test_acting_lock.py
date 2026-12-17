@@ -161,3 +161,37 @@ def test_the_cli_says_why_it_refused(monkeypatch, capsys):
     args = cli.build_parser().parse_args(["run", "--text", "x", "--provider", "fake:s"])
     assert cli.cmd_run(args) == 2
     assert "Another Freefall agent is acting" in capsys.readouterr().err
+
+
+def test_probe_refuses_while_held_and_passes_when_free():
+    acting.probe()  # free: no raise, and does not hold it
+    with acting.acting():
+        with pytest.raises(AgentActing, match="Another Freefall agent is acting"):
+            acting.probe()
+    acting.probe()
+
+
+def test_mcp_run_task_refuses_synchronously_while_lock_held(monkeypatch):
+    # The MCP/control caller must get the refusal reason in its error, not a
+    # task id whose note is the only place agent_acting appears.
+    from freefall.config import Config
+    from freefall.server.session import Session
+
+    s = Session(Config(provider="openrouter:test/planner", decider="fake"))
+    s.local = False  # no capture backend in a unit test
+    s.mode = "background"
+    s.modes = {"background", "dry-run", "guide"}
+    started = []
+
+    async def fake_start(text, mode=None, provider=None, decider=None, user=False):
+        started.append((text, mode))
+        return {"task_id": 1, "state": "active"}
+
+    s.start = fake_start
+    with acting.acting():
+        with pytest.raises(AgentActing, match="Another Freefall agent is acting"):
+            asyncio.run(s.call("run_task", text="open Downloads"))
+        assert started == []  # refused before any task was spawned
+        # Dry-run never acts, so the lock does not refuse it.
+        out = asyncio.run(s.call("run_task", text="open Downloads", mode="dry-run"))
+        assert out["state"] == "active" and started == [("open Downloads", "dry-run")]

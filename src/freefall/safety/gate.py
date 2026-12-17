@@ -709,6 +709,7 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    declined: bool = False  # a confirm the user did not approve (no, or it timed out)
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -1221,6 +1222,7 @@ class SafetyGate:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
             else:
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
+                v.declined = True
         if v.action != "deny":
             if cmd.verb == "press" and set(cmd.args["keys"]) in ({"cmd", "space"}, {"cmd", "tab"}):
                 self.launcher_open = True

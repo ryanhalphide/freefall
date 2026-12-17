@@ -78,6 +78,18 @@ def _try_lock(fd: int) -> bool:
     return True  # no lock call on this system
 
 
+def probe() -> None:
+    """Raise AgentActing at once if another run holds the lock (or
+    LockUnavailable if it cannot be opened), without holding it. The
+    MCP/control run_task path probes before spawning the task job, so the
+    caller gets the refusal reason in its error instead of a task id whose
+    note is the only place the refusal appears. The job still takes the
+    real lock when it acts; a holder arriving between probe and job is
+    refused there as before."""
+    with acting():
+        pass
+
+
 @contextmanager
 def acting() -> Iterator[None]:
     """Hold the acting lock for the block; AgentActing at once if another run

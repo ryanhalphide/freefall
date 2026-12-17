@@ -5,8 +5,10 @@ planner's habit of opening Spotlight first (`press cmd+space`) came back from
 the client as `no_target_app`, and the task stopped on step 1. Now the app
 client's prompt says `open "Name"` instead of Spotlight, Background mode is
 explained every turn, and a client refusal that posted nothing goes back to
-the planner as feedback (twice in a row at most). Drive mode, safety denials
-and unknown errors still stop the task. System shortcuts such as cmd+space are
+the planner as feedback (twice in a row at most). Drive mode, hard safety denials
+and unknown errors still stop the task. A confirmation the user does not
+approve (declined, or the countdown times out) is feedback too: the planner
+finishes without that line instead of the task stopping on it. System shortcuts such as cmd+space are
 now refused in the brain before they reach the client (test_issue86_background_done),
 so these tests use another line the client refuses.
 
@@ -446,3 +448,29 @@ def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(m
     opened = [r for r in results if r.command.verb == "open"]
     assert len(opened) == 1 and opened[0].error is None
     assert opened[0].opened_app == ("Other" if mode == "drive" else None)
+
+
+def test_declined_confirmation_is_feedback_and_the_planner_finishes(monkeypatch):
+    # Downloads repro (Dec 17): goal met, final close-window line asked for
+    # confirmation, the 1 s countdown timed out (= no), and the whole task
+    # stopped "command failed or denied". Now the decline goes back to the
+    # planner, which finishes without the line.
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["press cmd+w"], ['done "Downloads is open; window left open"']], seen)
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="open Downloads, then close that window")
+            q = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"].startswith("done ")
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert not s.stopped
+
+    asyncio.run(run())
+    feedback = seen[1][1]
+    assert "press cmd+w was not confirmed" in feedback and "Do not retry" in feedback

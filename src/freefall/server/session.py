@@ -33,6 +33,7 @@ from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
+from ..safety.acting import probe as acting_probe
 from ..safety import egress
 from ..safety.gate import TypedLine
 from ..tasks import TaskStore
@@ -1558,6 +1559,19 @@ class Session:
                 return dict(stopped=True)
             case "run_task":
                 args.pop("user", None)
+                # An acting mode while another run holds the lock: refuse
+                # here, synchronously, so the MCP/control caller gets the
+                # reason in its error text. Without this the caller got a
+                # task id and success, and the refusal lived only in the
+                # task note (agent_acting) it might never poll.
+                mode = args.get("mode") or self.mode
+                self.validate_mode(mode)
+                if mode not in ("dry-run", "guide"):
+                    try:
+                        acting_probe()
+                    except AgentActing as exc:
+                        log(f"refused run_task: {exc}")
+                        raise
                 # The caller names where frames go only within what the user
                 # configured (public #957): anything else is refused, never
                 # swapped for another backend.

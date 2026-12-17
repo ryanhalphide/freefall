@@ -345,9 +345,12 @@ class WireSink(Executor):
 
 
 # Client refusals the planner can work around. Nothing was posted for any of
-# them, so another turn is safe. A safety denial, a failed post or anything
-# unknown still stops the task, and so does every refusal in Drive mode, where
-# the real pointer and keyboard are in play.
+# them, so another turn is safe. A hard safety denial, a failed post or
+# anything unknown still stops the task, and so does every refusal in Drive
+# mode, where the real pointer and keyboard are in play. A confirmation the
+# user did not approve (declined, or the countdown timed out) is also
+# feedback in Background/Dry-run: the line never ran, and the planner must
+# finish without it instead of the task dying on a step it may not need.
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
@@ -514,6 +517,14 @@ class SessionBrain(Brain):
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif timing.extra.get("declined") and s.mode in ("background", "dry-run") and self._recoveries < MAX_RECOVERIES:
+                self._recoveries += 1
+                self.feedback.append(
+                    f"{cmd.raw} was not confirmed by the user (declined, or the confirmation "
+                    "timed out), so it did not run. Do not retry it or anything equivalent. "
+                    "If the goal is already met, finish with done; otherwise choose a safer "
+                    "way, or use say to report what still needs the user."
+                )
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.

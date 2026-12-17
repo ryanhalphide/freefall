@@ -137,6 +137,26 @@ def test_nack_stops_pending_and_requires_fresh_frame():
     asyncio.run(run())
 
 
+def test_retry_after_stop_acts_on_static_screen_without_new_frame():
+    # Regression: stop() sets fresh_after; a static screen sends no new
+    # frame, so fresh() timed out and every later task failed zero-step
+    # ("waiting for a fresh frame") until something moved. The newest
+    # frame still shows the static screen: the retry must act on it.
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "input.text.append", text="test")
+            await until(ws, "computer.commands")
+            await send(ws, "computer.input.nack", scope="user-input", cmd_ids=[])
+            await until(ws, "computer.label.updated", label="Paused")
+            await until(ws, "task.updated", state="stopped")
+            await send(ws, "input.text.append", text="retry")
+            # No new frame is sent; commands must still arrive.
+            assert (await until(ws, "computer.commands"))["cmds"]
+            assert s.fresh_after is None
+
+    asyncio.run(run())
+
+
 def test_held_modifier_runs_without_confirmation_but_delete_asks(monkeypatch):
     as_brain_host(monkeypatch, "macos")
 

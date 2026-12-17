@@ -1035,10 +1035,23 @@ class Session:
         return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
 
     async def fresh(self):
-        if self.fresh_after is not None:
-            if not await self.ring.wait_for(lambda f: f.t > self.fresh_after, 5):
-                raise ValueError("waiting for a fresh frame")
+        if self.fresh_after is None:
+            return
+        if await self.ring.wait_for(lambda f: f.t > self.fresh_after, 2):
             self.fresh_after = None
+            return
+        # No new frame in 2s. A static screen sends none (ScreenCaptureKit
+        # idle + heartbeat only on delivery), so the newest frame still
+        # shows the screen: proceed instead of failing every task after a
+        # stop. Only a held frame (password-field check) blocks, and then
+        # say why. Either way clear fresh_after: leaving it set poisoned
+        # every later task with the same silent zero-step failure.
+        self.fresh_after = None
+        if self.frames_held is not None:
+            raise ValueError(self.held_message())
+        if self.ring.newest() is None:
+            raise ValueError("no screen frame yet: Freefall needs Screen Recording to act")
+        log("fresh: no new frame in 2s, screen static; using newest frame")
 
     async def _cancelled_job(self, t):
         # Closing Live can cancel a job through its delegate watcher.
@@ -1054,6 +1067,7 @@ class Session:
 
     async def plan(self, b, t, routine=None):
         candidate = None
+        log(f"task {t.id} started mode={self.mode}")
         try:
             await self.publish_tasks()
             await self.label("Thinking")

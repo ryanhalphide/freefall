@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 import subprocess
 import sys
+from pathlib import Path
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
@@ -18,6 +21,28 @@ from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
 
+# An arithmetic expression typed into Calculator: digits plus an operator,
+# nothing else. Used for the pre-type all-clear below.
+_ARITHMETIC = re.compile(r"^[0-9][0-9\s.+\-*/()%=]*[+\-*/][0-9\s.+\-*/()%=]*$")
+
+
+def open_timeout(load1: float | None = None) -> float:
+    """Seconds to wait for `open` before verifying instead of failing.
+
+    Under heavy load (load avg ~194 observed) LaunchServices can take far
+    longer than the old fixed 10 s; scale the wait with load, capped so a
+    wedged `open` still hands control back to the planner."""
+    if load1 is None:
+        try:
+            load1 = os.getloadavg()[0]
+        except (AttributeError, OSError):
+            load1 = 0.0
+    return 10.0 + min(20.0, max(0.0, load1 - 4.0))
+
+
+def _norm_target(name: str) -> str:
+    return name.strip().lower().removesuffix(".app").rstrip("/").strip()
+
 
 @dataclass
 class ExecResult:
@@ -30,6 +55,7 @@ class ExecResult:
     injected: bool = False
     error: str | None = None
     opened_app: str | None = None
+    note: str | None = None  # planner feedback that is not an error (dedupe, slow open, pre-clear)
 
 
 class Executor:
@@ -44,6 +70,12 @@ class Executor:
         # button went down: release_all lets go there.
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
+        # Targets this run already opened: a repeat focuses the existing
+        # app/window instead of creating another one (Finder windows piled
+        # up when the planner could not confirm from another display).
+        self._opened_targets: set[str] = set()
+        # Injectable for tests; None reads LaunchServices (act/focus.py).
+        self.frontmost_name: Callable[[], str | None] | None = None
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
@@ -52,37 +84,7 @@ class Executor:
             res.error = "element commands need a client with an element table"
             return res
         if cmd.verb == "open" and self.live:
-            # Local runner: open the app/folder/URL directly instead of
-            # forcing the planner through Spotlight (which races focus and
-            # toggles). argv form, no shell; the safety gate already ran.
-            name = str(cmd.args.get("text") or cmd.args.get("name") or "").strip()
-            if sys.platform != "darwin" or not name:
-                res.error = "open needs the Freefall app client"
-                return res
-            argv = ["open", name] if "://" in name or name.startswith("/") else ["open", "-a", name]
-            try:
-                proc = await asyncio.to_thread(
-                    subprocess.run, argv, capture_output=True, text=True, timeout=10
-                )
-            except Exception as exc:
-                res.error = f"open failed: {exc}"
-                return res
-            if proc.returncode != 0:
-                # Not an app name: maybe a folder like "Downloads".
-                from pathlib import Path
-
-                folder = Path.home() / name
-                if folder.is_dir():
-                    proc = await asyncio.to_thread(
-                        subprocess.run, ["open", str(folder)], capture_output=True, text=True, timeout=10
-                    )
-            if proc.returncode != 0:
-                res.error = f"open {name!r} failed: {(proc.stderr or '').strip()[:160]}"
-                return res
-            res.opened_app = name
-            res.posted_t = self.clock.now()
-            res.injected = True
-            return res
+            return await self._execute_open(cmd, res)
         if cmd.verb == "copy" and self.live:
             res.error = "copy needs the Freefall app client"
             return res
@@ -92,6 +94,16 @@ class Executor:
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
             res.events = plan_events(cmd, mapping, deepcopy(self.held))
+            if self._calculator_preclear(cmd):
+                # Calculator keeps its old entry and typing appends to it
+                # (123+456 became a 15-digit accumulation). Escape is AC:
+                # clear first, then the expression lands on a clean display.
+                clear = Command("press", {"keys": ["escape"]}, "press escape", cmd.index)
+                res.events = plan_events(clear, mapping, deepcopy(self.held)) + res.events
+                res.note = (
+                    "Calculator was cleared (escape/AC) before typing the expression; "
+                    "verify the display shows the expected result before done."
+                )
         except Exception as exc:
             res.error = str(exc)
             return res
@@ -104,6 +116,116 @@ class Executor:
             self.release_all()
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
+        return res
+
+    def _frontmost(self) -> str | None:
+        if self.frontmost_name is not None:
+            try:
+                return self.frontmost_name()
+            except Exception:
+                return None
+        try:
+            from .focus import MacFrontApp
+
+            front = MacFrontApp()
+            pid = front.front_pid()
+            return front.app_name(pid) if pid else None
+        except Exception:
+            return None
+
+    def _calculator_preclear(self, cmd: Command) -> bool:
+        if cmd.verb != "type" or not self.live or sys.platform != "darwin":
+            return False
+        text = str(cmd.args.get("text") or "").strip()
+        if not _ARITHMETIC.match(text):
+            return False
+        front = self._frontmost()
+        return bool(front) and _norm_target(front) == "calculator"
+
+    def _run_open(self, argv: list[str]) -> tuple[int | None, str]:
+        """Run `open` detached; (returncode, stderr), returncode None on
+        timeout. A timeout does not kill the launched app: the request is
+        already with LaunchServices, so only the `open` CLI is stopped."""
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            _, stderr = proc.communicate(timeout=open_timeout())
+            return proc.returncode, stderr or ""
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+            return None, ""
+
+    async def _execute_open(self, cmd: Command, res: ExecResult) -> ExecResult:
+        # Local runner: open the app/folder/URL directly instead of forcing
+        # the planner through Spotlight (which races focus and toggles).
+        # argv form, no shell; the safety gate already ran.
+        name = str(cmd.args.get("text") or cmd.args.get("name") or "").strip()
+        if sys.platform != "darwin" or not name:
+            res.error = "open needs the Freefall app client"
+            return res
+        is_url = "://" in name or name.startswith("mailto:")
+        folder = None
+        if not is_url:
+            candidate = Path(name).expanduser() if name.startswith(("/", "~")) else Path.home() / name
+            if candidate.is_dir():
+                folder = candidate
+        key = f"folder:{folder}" if folder else f"app:{_norm_target(name)}"
+        repeat = key in self._opened_targets and not is_url
+        if repeat:
+            # Already opened this run: focus the existing app/window. For a
+            # folder, activating Finder reuses its window; re-opening the
+            # path is what piled up extra Finder windows.
+            argv = ["open", "-a", "Finder"] if folder else ["open", "-a", name]
+        elif is_url or name.startswith("/"):
+            argv = ["open", name]
+        elif folder:
+            argv = ["open", str(folder)]
+        else:
+            argv = ["open", "-a", name]
+        try:
+            returncode, stderr = await asyncio.to_thread(self._run_open, argv)
+        except Exception as exc:
+            res.error = f"open failed: {exc}"
+            return res
+        if returncode is None:
+            # Timed out under load: verify via the frontmost app instead of
+            # failing the whole run. Even unverified, the launch may still
+            # land, so report success with a do-not-reopen note; the next
+            # turn sees the frontmost app in its context.
+            front = self._frontmost()
+            want = "finder" if folder else _norm_target(name)
+            if front and (want in _norm_target(front) or _norm_target(front) in want):
+                res.note = (
+                    f"open {name!r} was slow but {front} is now frontmost; it is open. "
+                    "Do not open it again; proceed or write done."
+                )
+            else:
+                res.note = (
+                    f"open {name!r} timed out under load and may still be launching. "
+                    "Do not open it again; wait and check the frontmost app / element list, "
+                    "which confirm it even if this display does not show the window."
+                )
+        elif returncode != 0:
+            res.error = f"open {name!r} failed: {stderr.strip()[:160]}"
+            return res
+        elif repeat:
+            res.note = (
+                f"{name!r} was already opened this run; focused the existing app/window "
+                "instead of opening another. Proceed with the next step or write done."
+            )
+        self._opened_targets.add(key)
+        res.opened_app = name
+        res.posted_t = self.clock.now()
+        res.injected = True
         return res
 
     async def _post_events(self, res: ExecResult) -> None:

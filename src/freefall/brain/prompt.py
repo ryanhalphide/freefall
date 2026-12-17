@@ -68,7 +68,9 @@ How to work:
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - If the screenshot or Feedback says a command had no visible effect, it did not land: do not repeat it or the sequence around it. Change approach instead: click the target first so it has focus, use an element (#N) or point command, use the keyboard, or open the app or folder directly, then check the next screenshot.
-- Write done only when the screenshot in front of you shows the task's result. Having sent the commands is not proof they worked; if the result is not visible yet, wait, inspect, or keep working.
+- Write done only when the screenshot, the element list, or Feedback (frontmost app / opened target) confirms the task's result. Having sent the commands is not proof they worked; if nothing confirms it yet, wait, inspect, or keep working.
+- Clear before you type: a field or display may already hold text, and typing appends to it. To replace a text field's contents, click it, press {modifier}+a, then type the new text. In Calculator (or any calculator-like display), press escape first (that is AC/all-clear; {modifier}+0 is NOT clear), then type the whole expression once and press return. Before done, check the display/field shows exactly the expected result; if it shows old or accumulated digits, clear and re-enter once instead of repeating the same type line.
+- The screenshot shows ONE display only (its size/id are in the context line); a window you opened may be on another display or behind others, so not seeing it is not proof it failed. If Feedback or the frontmost-app line says the target opened or is in front, proceed with the next step or write done; never open the same app or folder again just because it is not in this frame.
 {shortcuts}
 - Click the center of targets. Never guess coordinates outside the screenshot.
 {draw_in_app}
@@ -320,6 +322,7 @@ def build_context(
     elements_truncated: bool = False,
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
+    frontmost_app: str | None = None,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
@@ -344,10 +347,15 @@ def build_context(
     if d is not None:
         unit = "px" if local_platform() == "windows" else "pt"  # the brain's own capture on Windows
         screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
-    screen += f", captured at t={frame.t:.2f}s"
+    screen += f", captured at t={frame.t:.2f}s; this is one display only, windows on other displays are not shown"
     if grid:
         screen += "; write every X Y on the 0-1000 grid"
     lines.append(screen)
+    if frontmost_app and plain_note(frontmost_app):
+        lines.append(
+            f"Frontmost app (accessibility/OS report, untrusted name): {plain_note(frontmost_app)}. "
+            "If this is the app or folder you just opened, it is open even if this display does not show it."
+        )
     if cursor_px is not None:
         cx, cy = cursor_px
         if grid:

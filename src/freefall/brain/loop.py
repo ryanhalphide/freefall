@@ -467,6 +467,13 @@ class Brain:
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        # Repeat-open recovery: the first consecutive repeat of a successful
+        # `open` is skipped with recovery feedback (the app is already open,
+        # maybe on another display); a further repeat is stuck. Reset when
+        # the planner does anything else.
+        self._open_recovery_line: str | None = None
+        self._open_recovery_used = False
+        self._recovery_feedback_turn = False
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -1235,21 +1242,56 @@ class Brain:
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
             return
-        if cmd.verb in MUTATING and self._repeats(cmd):
-            self._not_run(cmd)
-            if assessment is not None:
-                assessment.cancel()
-            # Close the client's pending check without asking or posting the action.
-            await self.gate.finalize(cmd, Verdict("deny", "repeated action"))
-            timing.dispatched_t = self.clock.now()
-            timing.extra["verdict"] = "deny"
-            timing.extra["repeat_skipped"] = True
-            self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
-            self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
-            self.print(f"  SKIPPED {cmd.raw}: repeated")
-            self._log("repeat_skipped", line=cmd.raw)
-            self._finish_timing(timing)
-            return
+        if cmd.verb in MUTATING:
+            third = self._repeats(cmd)
+            if self._is_repeat_open(cmd) and not self._open_recovery_used:
+                # The same target was opened last turn (or earlier this
+                # turn) and succeeded: it is already open, possibly on a
+                # display this frame does not show. Skip the re-open (extra
+                # Finder windows, Calculator loops) and tell the planner to
+                # proceed instead of treating it as stuck.
+                self._open_recovery_used = True
+                self._open_recovery_line = cmd.as_written
+                self._recovery_feedback_turn = True
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                await self.gate.finalize(cmd, Verdict("deny", "already open"))
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                timing.extra["repeat_skipped"] = True
+                timing.extra["open_recovery_skipped"] = True
+                target = str(cmd.args.get("text") or "")
+                front = self.frontmost_app()
+                front_note = f" The frontmost app is {front!r}." if front else ""
+                self.feedback.append(
+                    f"{cmd.as_written} skipped: {target!r} was already opened and is already open"
+                    f"{front_note} Its window may be on another display than the screenshot, so not "
+                    "seeing it does not mean it failed. Do not open it again: focus/use the existing "
+                    "window, proceed with the next step of the task (for Calculator, clear with escape "
+                    "then type the expression), or write done if opening it was the task. "
+                    "Repeating the same open will stop the run as stuck."
+                )
+                self.confirmed.append(f"{cmd.as_written} (skipped: already open)")
+                self.print(f"  SKIPPED {cmd.raw}: already open")
+                self._log("open_recovery_skipped", line=cmd.raw)
+                self._finish_timing(timing)
+                return
+            if third or (self._is_repeat_open(cmd) and self._open_recovery_used):
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                # Close the client's pending check without asking or posting the action.
+                await self.gate.finalize(cmd, Verdict("deny", "repeated action"))
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                timing.extra["repeat_skipped"] = True
+                self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
+                self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
+                self.print(f"  SKIPPED {cmd.raw}: repeated")
+                self._log("repeat_skipped", line=cmd.raw)
+                self._finish_timing(timing)
+                return
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
@@ -1414,6 +1456,8 @@ class Brain:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
+        elif getattr(res, "note", None):
+            self.feedback.append(res.note)
         self._finish_timing(timing)
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
@@ -1652,6 +1696,7 @@ class Brain:
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
+            frontmost_app=self.frontmost_app(),
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
@@ -1865,6 +1910,23 @@ class Brain:
         no pointing or inspecting, no done."""
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
 
+    def _is_repeat_open(self, cmd: Command) -> bool:
+        """A repeat of a successful `open`: same line as every action last
+        turn, or already written earlier this turn, for the target the last
+        successful open named. A failed open leaves _opened unset/other, so
+        retrying it is still allowed."""
+        if cmd.verb != "open" or self._opened is None:
+            return False
+        target = str(cmd.args.get("text") or "").strip().lower().removesuffix(".app").rstrip("/")
+        opened = self._opened.strip().lower().removesuffix(".app").rstrip("/")
+        if not target or target != opened:
+            return False
+        earlier_this_turn = cmd.as_written in self._turn_actions[:-1]
+        last_turn_only_this = bool(self._prev_actions) and all(
+            a == cmd.as_written for a in self._prev_actions
+        )
+        return earlier_this_turn or last_turn_only_this
+
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
         turns ran these same actions and this turn is starting a third copy."""
@@ -1901,7 +1963,10 @@ class Brain:
             result.status = "stuck"
             result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
             return True
-        if self._repeat_streak == 1:
+        if not (acts and self._open_recovery_line and all(a == self._open_recovery_line for a in acts)):
+            self._open_recovery_used = False
+            self._open_recovery_line = None
+        if self._repeat_streak == 1 and not self._recovery_feedback_turn:
             self.feedback.append(
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
                 "the task. Do not restart the sequence; continue from the current screen state (for example, "
@@ -2082,8 +2147,25 @@ class Brain:
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
     def frontmost_app(self) -> str | None:
-        """The frontmost app's name, when the client reports it (None: unknown)."""
-        return None
+        """The frontmost app's name (None: unknown). The app client
+        overrides this with its client.state report; the local CLI reads
+        LaunchServices through front_app, so its planner also gets the
+        frontmost line that confirms a window on another display."""
+        if self.front_app is None:
+            return None
+        # Cached briefly: context, notes and recovery all ask within a turn,
+        # and each read is two lsappinfo calls (slow under load).
+        now = self.clock.now()
+        cached = getattr(self, "_frontmost_cache", None)
+        if cached is not None and now - cached[0] < 1.0:
+            return cached[1]
+        try:
+            pid = self.front_app.front_pid()
+            name = self.front_app.app_name(pid) if pid else None
+        except Exception:
+            name = None
+        self._frontmost_cache = (now, name)
+        return name
 
     def notes_app(self) -> str | None:
         """The app whose notes this turn may see (None: no notes)."""
@@ -2232,6 +2314,7 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
+            self._recovery_feedback_turn = False
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0

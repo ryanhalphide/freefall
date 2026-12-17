@@ -191,14 +191,14 @@ def test_another_key_just_after_the_prompt_still_interrupts_the_line(delay_s):
 def test_failed_cli_open_cannot_type_in_the_previous_app():
     script = 'open "Example"\ntype "sample"\npress return\ndone "filled"\n'
     brain, provider, backend, _ = make(script, dry_run=False, max_turns=1, app_response_timeout_s=0.01)
-    # The CLI's real open refusal, still with the recording DryRunBackend.
+    # The CLI now opens locally; a missing app fails for real, still with the recording DryRunBackend.
     brain.executor.live = True
     provider.chunk = len(script)  # every line is already queued when open fails
     result = asyncio.run(brain.run("fill the form"))
     assert backend.posted == []
     assert result.status == "stopped" and "open" in result.summary
     assert [t.command for t in result.timings] == ['open "Example"']
-    assert "needs the Freefall app client" in result.timings[0].extra["error"]
+    assert "open 'Example' failed" in result.timings[0].extra["error"]
 
 
 def test_declined_step_does_not_run_following_keys_or_retry():

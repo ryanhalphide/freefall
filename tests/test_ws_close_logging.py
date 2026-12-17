@@ -134,6 +134,6 @@ def test_prompt_verify_recover_and_never_empty():
     for prompt in (system_prompt(platform="macos"), system_prompt(platform="macos", app_client=True)):
         assert "Never reply with prose only, and never reply empty" in prompt
         assert "do not repeat it or the sequence around it" in prompt
-        assert "Write done only when the screenshot in front of you shows the task's result" in prompt
+        assert "Write done only when the screenshot, the element list, or Feedback (frontmost app / opened target) confirms the task's result" in prompt
     app = system_prompt(platform="macos", app_client=True)
     assert 'open "Name"' in app and "cmd+space opens Spotlight" not in app

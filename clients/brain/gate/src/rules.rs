@@ -226,7 +226,16 @@ fn subset(combo: &[&str], keys: &BTreeSet<String>) -> bool {
 /// `press` or `hold` of Space or Return: it presses whatever has focus.
 pub fn is_focus_key(cmd: &Command) -> bool {
     match cmd.verb.as_str() {
-        "press" => cmd.keys.iter().flatten().any(|k| FOCUS_KEYS.contains(&k.as_str())),
+        // A chord (cmd+space, control+return) is a shortcut, not a
+        // focused-button press: modifiers take it out of this rule,
+        // mirroring the Python gate.
+        "press" => {
+            let keys: Vec<&str> = cmd.keys.iter().flatten().map(String::as_str).collect();
+            keys.iter().any(|k| FOCUS_KEYS.contains(k))
+                && !keys
+                    .iter()
+                    .any(|k| ["cmd", "control", "option", "fn"].contains(k))
+        }
         "hold" => cmd.key.as_deref().is_some_and(|k| FOCUS_KEYS.contains(&k)),
         _ => false,
     }

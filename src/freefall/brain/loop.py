@@ -1377,6 +1377,22 @@ class Brain:
             elif mouse and cmd.verb == "hold":
                 self._planned_held.discard("mouse")  # the button never went down
             self._not_run(cmd)  # the planned focus never happened
+            if verdict.declined and self.stops_on_refused_line and cmd.verb in MUTATING:
+                # A confirmation the user did not approve (declined, or it
+                # timed out): the line never ran. Feed it back and let the
+                # planner finish without it, instead of stopping the whole
+                # task on a step it may not need (the server brain does the
+                # same in Background/Dry-run; dispatch.py). Capped, so a
+                # planner that keeps asking still stops.
+                self._declined = getattr(self, "_declined", 0) + 1
+                if self._declined <= 2:
+                    self.feedback.append(
+                        f"{cmd.as_written} was not confirmed by the user, so it did not run. "
+                        "Do not retry it or anything equivalent. If the goal is already met, "
+                        "finish with done; otherwise choose a safer way, or use say to report "
+                        "what still needs the user."
+                    )
+                    return
             self._stop_on_refused(cmd, f"{cmd.verb} denied")  # after the let-go above, which a stop would skip
             return
         self._send_to = None

@@ -516,3 +516,24 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+def test_declined_confirmation_is_feedback_not_a_stop():
+    # A/B Dec 17: type "123+456\n" always asks (multiline presses Return),
+    # the confirm went unanswered, and the CLI run stopped "type denied"
+    # with the goal one press-return away. Now the planner is told and
+    # finishes without the line.
+    brain, provider, backend, _ = make(
+        ['type "hi\\n"\n', 'done "left it untyped"\n'], dry_run=False
+    )
+    brain.gate.live = True
+
+    async def no(cmd, verdict):
+        return False
+
+    brain.gate.confirm = no
+    result = asyncio.run(brain.run("type hi"))
+    assert result.status == "done"
+    assert not any("hi" in str(e) for e in backend.posted)
+    second_turn = provider.calls[1]["messages"][-1].content
+    assert "was not confirmed" in second_turn and "Do not retry" in second_turn
